@@ -16,6 +16,17 @@ const EXT_TYPES: Record<string, string> = {
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   xls: "application/vnd.ms-excel",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  // Fotos e vídeos de celular que às vezes chegam sem tipo
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  heic: "image/heic",
+  heif: "image/heif",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  "3gp": "video/3gpp",
+  webm: "video/webm",
 };
 
 function safeName(name: string) {
@@ -74,12 +85,41 @@ function friendlyError(message: string) {
   return message;
 }
 
+/** Tipo do arquivo pelo navegador ou, se vier vazio (comum no celular), pela extensão. */
+export function mimeOf(file: File | Blob, name: string) {
+  const ext = name.split(".").pop()?.toLowerCase() || "";
+  return file.type || EXT_TYPES[ext] || "application/octet-stream";
+}
+
+/** Confere antes de enviar: arquivo grande demais já aparece com erro, sem esperar o upload. */
+export function precheckFile(file: File): string | null {
+  const mime = mimeOf(file, file.name);
+  // Fotos grandes são reduzidas antes do envio; vídeos e documentos vão do jeito que estão.
+  if (!mime.startsWith("image/") && file.size > MAX_FILE_BYTES) {
+    const mb = (file.size / 1024 / 1024).toFixed(0);
+    return mime.startsWith("video/")
+      ? `Vídeo de ${mb} MB (limite 50 MB). Grave um vídeo mais curto ou mande pelo WhatsApp.`
+      : `Arquivo de ${mb} MB (limite 50 MB).`;
+  }
+  if (mime === "application/octet-stream") return "Tipo de arquivo não reconhecido. Envie foto, vídeo, PDF, Word ou Excel.";
+  return null;
+}
+
+// Se o envio ficar parado (sem nenhum byte saindo) por este tempo, desiste e mostra "Tentar de novo".
+// Sem isso, uma queda de internet no celular deixava o arquivo "Carregando" para sempre.
+const STALL_MS = 45_000;
+
 /**
- * Envia um arquivo direto do navegador para o Supabase Storage.
+ * Envia um arquivo direto do navegador para o Supabase Storage (com progresso e tempo limite).
  * Não passa pela Vercel, então não sofre o limite de 4,5 MB das funções.
  * Lança um erro com mensagem em português se o envio falhar.
  */
-export async function uploadFile(file: File | Blob, folder: string, originalName?: string): Promise<UploadedFile> {
+export async function uploadFile(
+  file: File | Blob,
+  folder: string,
+  originalName?: string,
+  onProgress?: (pct: number) => void,
+): Promise<UploadedFile> {
   if (!isSupabaseConfigured) {
     throw new Error("Supabase não está configurado neste ambiente.");
   }
@@ -103,13 +143,52 @@ export async function uploadFile(file: File | Blob, folder: string, originalName
   }
 
   const path = `${folder}/${safeName(finalName)}`;
-  const { error } = await supabase.storage.from(BUCKET).upload(path, body, {
-    contentType: body.type || mime,
-    cacheControl: "31536000",
-    upsert: false,
-  });
-  if (error) throw new Error(friendlyError(error.message));
+  await enviarComProgresso(path, body, body.type || mime, onProgress);
 
   const { data } = supabase.storage.from(BUCKET).getPublicUrl(path);
   return { url: data.publicUrl, type: isImage ? "image" : isVideo ? "video" : isPdf ? "pdf" : "document" };
+}
+
+async function enviarComProgresso(path: string, body: Blob, contentType: string, onProgress?: (pct: number) => void) {
+  const base = import.meta.env.VITE_SUPABASE_URL as string;
+  const key = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+  const { data: { session } } = await supabase.auth.getSession();
+
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const encoded = path.split("/").map(encodeURIComponent).join("/");
+    xhr.open("POST", `${base}/storage/v1/object/${BUCKET}/${encoded}`);
+    xhr.setRequestHeader("apikey", key);
+    // Logado (editor de laudos) usa o token da sessão; o formulário público vai só com a chave pública.
+    if (session?.access_token) xhr.setRequestHeader("Authorization", `Bearer ${session.access_token}`);
+    else if (key.startsWith("eyJ")) xhr.setRequestHeader("Authorization", `Bearer ${key}`);
+    xhr.setRequestHeader("Content-Type", contentType);
+    xhr.setRequestHeader("cache-control", "max-age=31536000");
+    xhr.setRequestHeader("x-upsert", "false");
+
+    let parado: ReturnType<typeof setTimeout>;
+    const vigiar = () => {
+      clearTimeout(parado);
+      parado = setTimeout(() => xhr.abort(), STALL_MS);
+    };
+    xhr.upload.onprogress = (e) => {
+      vigiar();
+      if (e.lengthComputable && onProgress) onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+    };
+    xhr.onload = () => {
+      clearTimeout(parado);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        return resolve();
+      }
+      let msg = `Erro ${xhr.status}`;
+      try { const j = JSON.parse(xhr.responseText); msg = j.message || j.error || msg; } catch { /* resposta não-JSON */ }
+      if (xhr.status === 413) msg = "payload too large";
+      reject(new Error(friendlyError(msg)));
+    };
+    xhr.onerror = () => { clearTimeout(parado); reject(new Error("Sem conexão com a internet. Toque em Tentar de novo.")); };
+    xhr.onabort = () => reject(new Error("O envio parou (internet lenta ou instável). Toque em Tentar de novo."));
+    vigiar();
+    xhr.send(body);
+  });
 }

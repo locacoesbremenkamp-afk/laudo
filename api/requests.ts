@@ -18,6 +18,10 @@ async function authed(req: VercelRequest, res: VercelResponse) {
   return client;
 }
 
+// Banco fora do ar (ex.: projeto pausado no Supabase): mensagem clara para quem está abrindo o chamado.
+const OFFLINE = 'O sistema está temporariamente fora do ar. Tente de novo em alguns minutos ou avise a RZV Engenharia pelo WhatsApp.';
+const isOffline = (msg?: string) => /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|network/i.test(msg || '');
+
 const missingFunction = (msg?: string) => /create_request|PGRST202|function .* does not exist|Could not find the function/i.test(msg || '');
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -56,6 +60,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Caminho seguro (depois de rodar supabase/seguranca.sql): função do banco que só insere.
     const rpc = await anon.rpc('create_request', { payload: { ...row, attachments: atts } });
     if (!rpc.error) return res.status(201).json({ id: rpc.data });
+    if (isOffline(rpc.error.message)) return res.status(503).json({ error: OFFLINE });
     if (!missingFunction(rpc.error.message)) return res.status(500).json({ error: rpc.error.message });
 
     // Banco ainda no modo antigo (função não existe): insere direto.

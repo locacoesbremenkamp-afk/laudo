@@ -28,6 +28,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       ({ data, error } = await anon.from('requests').select(SAFE.replace('unit, ', '')).order('created_at', { ascending: false }) as any);
     }
   }
+  if (error && /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(error.message)) {
+    return res.status(503).json({ error: 'O sistema está temporariamente fora do ar. Tente de novo em alguns minutos.' });
+  }
   if (error) return res.status(500).json({ error: error.message });
 
   const rows = (data || []).map((r: any) => ({

@@ -4,7 +4,7 @@ import { Send, MapPin, Camera, CheckCircle2, Loader2, X as XIcon, Download, Shar
 import { motion, AnimatePresence } from "motion/react";
 import { toPng } from "html-to-image";
 import { cn } from "../lib/utils";
-import { uploadFile } from "../lib/storage";
+import { uploadFile, precheckFile } from "../lib/storage";
 import { COMPANIES, UNITS, isKnownCompany } from "../lib/companies";
 import { TicketCard, type Ticket } from "../components/TicketCard";
 
@@ -21,6 +21,10 @@ type Att = {
   url?: string;
   type?: string;
   error?: string;
+  /** 0–100 durante o envio */
+  pct?: number;
+  /** erro que não adianta tentar de novo (arquivo grande demais / tipo não aceito) */
+  fatal?: boolean;
 };
 
 const fileKind = (f: File) => {
@@ -100,23 +104,28 @@ export default function PublicRequestForm() {
     setAtts((prev) => prev.map((a) => (a.key === key ? { ...a, ...patch } : a)));
 
   const startUpload = (att: Att) => {
-    patchAtt(att.key, { status: "uploading", error: undefined });
-    uploadFile(att.file, "uploads")
-      .then((res) => patchAtt(att.key, { status: "done", url: res.url, type: res.type }))
+    patchAtt(att.key, { status: "uploading", error: undefined, pct: 0 });
+    uploadFile(att.file, "uploads", undefined, (pct) => patchAtt(att.key, { pct }))
+      .then((res) => patchAtt(att.key, { status: "done", url: res.url, type: res.type, pct: 100 }))
       .catch((err: any) => patchAtt(att.key, { status: "error", error: err?.message || "Falha no envio." }));
   };
 
   const addFiles = (list: FileList | null) => {
     if (!list || list.length === 0) return;
-    const fresh: Att[] = Array.from(list).map((file) => ({
-      key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      preview: file.type.startsWith("image") ? URL.createObjectURL(file) : "",
-      status: "uploading",
-    }));
+    const fresh: Att[] = Array.from(list).map((file) => {
+      const problema = precheckFile(file);
+      return {
+        key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        preview: file.type.startsWith("image") ? URL.createObjectURL(file) : "",
+        status: problema ? "error" : "uploading",
+        error: problema || undefined,
+        fatal: !!problema,
+      };
+    });
     setStepError("");
     setAtts((prev) => [...prev, ...fresh]);
-    fresh.forEach(startUpload);
+    fresh.filter((a) => !a.fatal).forEach(startUpload);
   };
 
   const removeAtt = (key: string) =>
@@ -182,8 +191,18 @@ export default function PublicRequestForm() {
       setStep(validate(1) ? 1 : 2);
       return;
     }
-    if (uploadingCount > 0) return setStepError("Aguarde os arquivos terminarem de carregar.");
-    if (errorCount > 0) return setStepError("Há arquivo com erro. Toque em \"Tentar de novo\" ou remova o arquivo antes de enviar.");
+    // Um anexo com problema nunca impede o chamado de sair: a pessoa decide se espera ou envia sem ele.
+    const faltando = uploadingCount + errorCount;
+    if (faltando > 0) {
+      const motivo = uploadingCount > 0 && errorCount === 0
+        ? `${uploadingCount} arquivo(s) ainda carregando.`
+        : `${faltando} arquivo(s) não carregaram.`;
+      const ok = window.confirm(
+        `${motivo}\n\nEnviar o chamado agora com os ${doneAtts.length} arquivo(s) que já carregaram?\n` +
+        `Os outros você pode mandar depois pelo WhatsApp junto com o card.\n\n(Cancelar = esperar)`
+      );
+      if (!ok) return;
+    }
     setLoading(true);
     try {
       const attachments = doneAtts.map((a) => ({ url: a.url!, type: a.type! }));
@@ -361,6 +380,7 @@ export default function PublicRequestForm() {
                           : errorCount > 0
                             ? `${errorCount} arquivo(s) com erro. Tente de novo ou remova.`
                             : `${doneAtts.length} arquivo(s) carregado(s). Pode enviar.`}
+                        {(uploadingCount > 0 || errorCount > 0) && " Se demorar, você pode enviar o chamado assim mesmo."}
                       </p>
                       <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                         {atts.map((a) => (
@@ -378,8 +398,11 @@ export default function PublicRequestForm() {
                             )}
 
                             {a.status === "uploading" && (
-                              <div className="absolute inset-x-0 bottom-0 bg-black/60 text-white text-[10px] font-semibold py-1 flex items-center justify-center gap-1">
-                                <Loader2 size={11} className="animate-spin" /> Carregando
+                              <div className="absolute inset-x-0 bottom-0 bg-black/60 text-white text-[10px] font-semibold">
+                                <div className="h-1 bg-blue-500 transition-all" style={{ width: `${a.pct || 0}%` }} />
+                                <div className="py-1 flex items-center justify-center gap-1">
+                                  <Loader2 size={11} className="animate-spin" /> {a.pct ? `${a.pct}%` : "Carregando"}
+                                </div>
                               </div>
                             )}
                             {a.status === "done" && (
@@ -391,9 +414,15 @@ export default function PublicRequestForm() {
                               <div className="absolute inset-0 bg-red-50/95 flex flex-col items-center justify-center gap-1.5 p-2 text-center">
                                 <AlertCircle size={16} className="text-red-600" />
                                 <span className="text-[10px] text-red-700 leading-tight line-clamp-3">{a.error}</span>
-                                <button type="button" onClick={() => startUpload(a)} className="text-[10px] font-bold text-red-700 underline flex items-center gap-1">
-                                  <RotateCw size={10} /> Tentar de novo
-                                </button>
+                                {a.fatal ? (
+                                  <button type="button" onClick={() => removeAtt(a.key)} className="text-[10px] font-bold text-red-700 underline">
+                                    Remover
+                                  </button>
+                                ) : (
+                                  <button type="button" onClick={() => startUpload(a)} className="text-[10px] font-bold text-red-700 underline flex items-center gap-1">
+                                    <RotateCw size={10} /> Tentar de novo
+                                  </button>
+                                )}
                               </div>
                             )}
 
@@ -431,16 +460,16 @@ export default function PublicRequestForm() {
               ) : (
                 <button
                   type="submit"
-                  disabled={loading || uploadingCount > 0 || errorCount > 0}
+                  disabled={loading}
                   className="flex-[2] py-3 sm:py-4 bg-blue-700 text-white rounded-xl sm:rounded-2xl font-semibold hover:bg-blue-800 transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm sm:text-base"
                 >
-                  {loading || uploadingCount > 0 ? <Loader2 className="animate-spin" /> : <Send size={18} />}
+                  {loading ? <Loader2 className="animate-spin" /> : <Send size={18} />}
                   {loading
                     ? (uploadProgress || "Enviando...")
                     : uploadingCount > 0
-                      ? "Aguardando arquivos..."
+                      ? `Enviar (${uploadingCount} carregando...)`
                       : errorCount > 0
-                        ? "Resolva os arquivos com erro"
+                        ? `Enviar sem os ${errorCount} com erro`
                         : doneAtts.length === 0
                           ? "Enviar sem anexos"
                           : `Enviar solicitação (${doneAtts.length} anexo${doneAtts.length > 1 ? "s" : ""})`}
